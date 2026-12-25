@@ -40,7 +40,18 @@ func getJSON(_ url: String, _ header: String, _ value: String,
 }
 
 struct Toggle { let id: String; let name: String; let join: Bool; let settings: [String: Bool] }
-struct Row { let title: String; let copy: String?; var toggle: Toggle? = nil }
+struct Row { let title: String; let copy: String?; var toggle: Toggle? = nil; var seen: Bool? = nil }
+
+// A tinted SF Symbol; change the names passed in to use other symbols
+func symbol(_ name: String, _ color: NSColor, _ label: String) -> NSImage? {
+    guard let base = NSImage(systemSymbolName: name, accessibilityDescription: label) else { return nil }
+    return NSImage(size: base.size, flipped: false) { rect in
+        base.draw(in: rect)
+        color.set()
+        rect.fill(using: .sourceAtop)
+        return true
+    }
+}
 
 // ZeroTier forgets a network when you leave it, so remember it here to reconnect
 let savedKey = "disconnectedNetworks"
@@ -112,11 +123,11 @@ func loadState() -> (connected: Bool, rows: [Row]) {
             var name = m["name"] as? String ?? ""
             if name.isEmpty { name = m["nodeId"] as? String ?? "unnamed" }
             let ip = (config?["ipAssignments"] as? [String])?.first ?? ""
-            list.append((now - last < 30 * 1000, name, ip))
+            list.append((now - last < 60 * 1000, name, ip))
         }
         list.sort { $0.seen != $1.seen ? $0.seen : $0.name.lowercased() < $1.name.lowercased() }
         for m in list {
-            rows.append(Row(title: "   \(m.seen ? "🟢" : "⚪️") \(m.name)  \(m.ip)", copy: m.ip))
+            rows.append(Row(title: "\(m.name)  \(m.ip)", copy: m.ip, seen: m.seen))
         }
     }
     UserDefaults.standard.set(saved, forKey: savedKey)
@@ -138,7 +149,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let work = DispatchQueue(label: "local.ztstatus.work")
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        item.button?.title = "⚪️"
+        item.button?.image = symbol("cycle.dashed", .systemGray, "Loading")
         refresh()
         Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in self.refresh() }
     }
@@ -156,7 +167,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func show(_ connected: Bool, _ rows: [Row]) {
-        item.button?.title = connected ? "🟢" : "🔴"
+        item.button?.image = connected
+            ? symbol("circle",NSColor(srgbRed: 0, green: 0.7, blue: 0.4, alpha: 1), "Connected")
+            : symbol("circle.slash", NSColor(srgbRed: 0.9, green: 0.3, blue: 0, alpha: 1), "Not connected")
         let menu = NSMenu()
         for row in rows {
             let action: Selector? = row.toggle != nil ? #selector(toggleNetwork(_:))
@@ -165,6 +178,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             entry.target = self
             if let toggle = row.toggle { entry.representedObject = toggle }
             else { entry.representedObject = row.copy }
+            if let seen = row.seen {
+                entry.image = seen
+                    ? symbol("circle.fill", .systemGreen, "Online")
+                    : symbol("circle", .systemGray, "Offline")
+                entry.indentationLevel = 1
+            }
             menu.addItem(entry)
         }
         menu.addItem(.separator())
