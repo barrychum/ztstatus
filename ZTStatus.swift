@@ -112,7 +112,7 @@ func loadState() -> (connected: Bool, rows: [Row]) {
             var name = m["name"] as? String ?? ""
             if name.isEmpty { name = m["nodeId"] as? String ?? "unnamed" }
             let ip = (config?["ipAssignments"] as? [String])?.first ?? ""
-            list.append((now - last < 5 * 60 * 1000, name, ip))
+            list.append((now - last < 30 * 1000, name, ip))
         }
         list.sort { $0.seen != $1.seen ? $0.seen : $0.name.lowercased() < $1.name.lowercased() }
         for m in list {
