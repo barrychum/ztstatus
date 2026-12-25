@@ -21,9 +21,12 @@ func apiToken() -> String? {
     return text.contains("=") ? nil : text
 }
 
-func getJSON(_ url: String, _ header: String, _ value: String) -> Any? {
+func getJSON(_ url: String, _ header: String, _ value: String,
+             method: String = "GET", body: [String: Any]? = nil) -> Any? {
     var req = URLRequest(url: URL(string: url)!, timeoutInterval: 8)
     req.setValue(value, forHTTPHeaderField: header)
+    req.httpMethod = method
+    if let body = body { req.httpBody = try? JSONSerialization.data(withJSONObject: body) }
     let done = DispatchSemaphore(value: 0)
     var result: Any?
     URLSession.shared.dataTask(with: req) { data, resp, _ in
@@ -36,7 +39,30 @@ func getJSON(_ url: String, _ header: String, _ value: String) -> Any? {
     return result
 }
 
-struct Row { let title: String; let copy: String? }
+struct Toggle { let id: String; let name: String; let join: Bool; let settings: [String: Bool] }
+struct Row { let title: String; let copy: String?; var toggle: Toggle? = nil }
+
+// ZeroTier forgets a network when you leave it, so remember it here to reconnect
+let savedKey = "disconnectedNetworks"
+func savedNetworks() -> [String: [String: Any]] {
+    UserDefaults.standard.dictionary(forKey: savedKey) as? [String: [String: Any]] ?? [:]
+}
+
+// Returns false if the ZeroTier service did not accept the request
+func applyToggle(_ t: Toggle) -> Bool {
+    guard let local = readTrimmed("Library/Application Support/ZeroTier/One/authtoken.secret") else { return false }
+    let before = savedNetworks()
+    if !t.join {
+        var saved = before
+        saved[t.id] = ["name": t.name, "settings": t.settings]
+        UserDefaults.standard.set(saved, forKey: savedKey)
+    }
+    let ok = getJSON("http://127.0.0.1:9993/network/\(t.id)", "X-ZT1-Auth", local,
+                     method: t.join ? "POST" : "DELETE",
+                     body: t.join ? t.settings : nil) != nil
+    if !ok && !t.join { UserDefaults.standard.set(before, forKey: savedKey) }
+    return ok
+}
 
 func loadState() -> (connected: Bool, rows: [Row]) {
     guard let local = readTrimmed("Library/Application Support/ZeroTier/One/authtoken.secret") else {
@@ -52,11 +78,21 @@ func loadState() -> (connected: Bool, rows: [Row]) {
     var connected = false
     var rows: [Row] = []
 
+    var saved = savedNetworks()
     for net in nets {
         let id = net["id"] as? String ?? ""
         let state = net["status"] as? String ?? "?"
         if online && state == "OK" { connected = true }
-        rows.append(Row(title: "\(net["name"] as? String ?? id): \(online ? state : "OFFLINE")", copy: id))
+        saved[id] = nil // joined again, here or elsewhere
+        let name = net["name"] as? String ?? ""
+        let title = name.isEmpty ? id : name
+        rows.append(Row(title: "\(title): \(online ? state : "OFFLINE")", copy: id))
+        var settings: [String: Bool] = [:]
+        for key in ["allowManaged", "allowGlobal", "allowDefault", "allowDNS"] {
+            settings[key] = net[key] as? Bool
+        }
+        rows.append(Row(title: "   Disconnect", copy: nil,
+                        toggle: Toggle(id: id, name: title, join: false, settings: settings)))
 
         guard let token = api, !token.isEmpty else {
             rows.append(Row(title: "   Add API token to see members", copy: nil))
@@ -83,13 +119,23 @@ func loadState() -> (connected: Bool, rows: [Row]) {
             rows.append(Row(title: "   \(m.seen ? "🟢" : "⚪️") \(m.name)  \(m.ip)", copy: m.ip))
         }
     }
-    if nets.isEmpty { rows.append(Row(title: "No networks joined", copy: nil)) }
+    UserDefaults.standard.set(saved, forKey: savedKey)
+    for (id, info) in saved.sorted(by: { $0.key < $1.key }) {
+        let name = info["name"] as? String ?? id
+        rows.append(Row(title: "\(name): DISCONNECTED", copy: id))
+        rows.append(Row(title: "   Connect", copy: nil,
+                        toggle: Toggle(id: id, name: name, join: true,
+                                       settings: info["settings"] as? [String: Bool] ?? [:])))
+    }
+    if nets.isEmpty && saved.isEmpty { rows.append(Row(title: "No networks joined", copy: nil)) }
     return (connected, rows)
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var busy = false
+    // Serial, so a refresh never overlaps a connect or disconnect
+    let work = DispatchQueue(label: "local.ztstatus.work")
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item.button?.title = "⚪️"
@@ -100,7 +146,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func refresh() {
         if busy { return }
         busy = true
-        DispatchQueue.global().async {
+        work.async {
             let state = loadState()
             DispatchQueue.main.async {
                 self.show(state.connected, state.rows)
@@ -113,9 +159,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.title = connected ? "🟢" : "🔴"
         let menu = NSMenu()
         for row in rows {
-            let entry = NSMenuItem(title: row.title, action: row.copy == nil ? nil : #selector(copyValue(_:)), keyEquivalent: "")
+            let action: Selector? = row.toggle != nil ? #selector(toggleNetwork(_:))
+                : row.copy != nil ? #selector(copyValue(_:)) : nil
+            let entry = NSMenuItem(title: row.title, action: action, keyEquivalent: "")
             entry.target = self
-            entry.representedObject = row.copy
+            if let toggle = row.toggle { entry.representedObject = toggle }
+            else { entry.representedObject = row.copy }
             menu.addItem(entry)
         }
         menu.addItem(.separator())
@@ -124,6 +173,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(again)
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
+    }
+
+    @objc func toggleNetwork(_ sender: NSMenuItem) {
+        guard let toggle = sender.representedObject as? Toggle else { return }
+        work.async {
+            let ok = applyToggle(toggle)
+            DispatchQueue.main.async {
+                if ok {
+                    self.refresh()
+                    // Queue one more in case a refresh was already running
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.refresh() }
+                    return
+                }
+                let alert = NSAlert()
+                alert.messageText = "Could not \(toggle.join ? "connect to" : "disconnect from") \(toggle.name)"
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
     }
 
     @objc func copyValue(_ sender: NSMenuItem) {
